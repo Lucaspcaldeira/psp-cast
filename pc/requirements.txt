@@ -1,0 +1,8 @@
+pygame-ce
+numpy
+pyusb
+libusb-package
+sounddevice
+# so para gerar o .exe / o icone:
+pyinstaller
+pillow
