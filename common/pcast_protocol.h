@@ -147,7 +147,7 @@ typedef struct pcast_status {
     pc_u8  fmt;
     pc_u8  flip_mode;    /* 1 = capturando pelos flips        */
     pc_s32 last_rc;      /* retorno do ultimo usb_send        */
-    pc_u32 skips;        /* quadros pulados por formato/tamanho invalido */
+    pc_u32 skips;        /* quadros pulados: formato invalido, ou o jogo redesenhava o buffer durante a leitura */
     pc_u32 busy_us;      /* CPU do laco de video no ultimo segundo (copia + conversao) */
     pc_u8  method;       /* PCAST_METHOD_*: como os quadros 8888 sao lidos             */
     pc_u8  color;        /* PCAST_COLOR_*: 8888 convertido ou mandado em 32 bits      */
