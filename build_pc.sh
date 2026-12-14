@@ -3,7 +3,7 @@
 # Uso: bash build_pc.sh
 set -euo pipefail
 cd "$(dirname "$0")"
-PY=.venv/Scripts/python
+PY="${PY:-.venv/Scripts/python}"   # no CI: PY=python
 
 $PY tools/make_icon.py >/dev/null
 $PY -m PyInstaller --noconfirm --clean --log-level WARN \
