@@ -3,9 +3,9 @@
 
 int  usb_init(void);
 void usb_shutdown(void);
-int  usb_active(void);
-int  usb_last_error(void);  /* codigo bruto do ultimo erro do usb_init */   /* registrado/ligado (mesmo sem PC) */
-int  usb_ready(void);
+int  usb_active(void);      /* registrado/ligado (mesmo sem PC)          */
+int  usb_last_error(void);  /* codigo bruto do ultimo erro do usb_init   */
+int  usb_ready(void);       /* ativado e com o PC conectado              */
 int  usb_hispeed(void);
 
 #define USB_EP_VIDEO 0   /* 0x81 */

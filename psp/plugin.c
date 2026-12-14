@@ -33,6 +33,7 @@
 PSP_MODULE_INFO("pspcast", 0x1007, 1, 0);
 
 #define LOG_PATH "ms0:/pspcast.log"
+#define LOG_MAX  (64 * 1024)
 
 static volatile int g_running = 1;
 static volatile int g_streaming;
@@ -57,6 +58,24 @@ static unsigned int   g_buf_data;   /* bytes de pixels que cabem               *
 static unsigned int   g_kfree;
 static int            g_hooks;
 static char           g_game[40];
+
+/* Threads do plugin, para o module_stop esperar cada uma terminar. */
+static SceUID g_threads[4];
+static int    g_thread_n;
+
+static int start_thread(const char *name, SceKernelThreadEntry fn, int prio, int stack, SceUInt attr)
+{
+    SceUID th = sceKernelCreateThread(name, fn, prio, stack, attr, NULL);
+    if (th < 0)
+        return th;
+    if (sceKernelStartThread(th, 0, NULL) < 0) {
+        sceKernelDeleteThread(th);
+        return -1;
+    }
+    if (g_thread_n < (int)(sizeof(g_threads) / sizeof(g_threads[0])))
+        g_threads[g_thread_n++] = th;
+    return th;
+}
 
 /* ------------------------------------------------------------------ */
 /* Log                                                                 */
@@ -203,6 +222,11 @@ static void apply_latch(SceCtrlLatch *l, int consume)
 static int h_peek_latch(SceCtrlLatch *l) { int r = o_peek_latch(l); if (r >= 0) apply_latch(l, 0); return r; }
 static int h_read_latch(SceCtrlLatch *l) { int r = o_read_latch(l); if (r >= 0) apply_latch(l, 1); return r; }
 
+/* Hooks instalados, para o module_stop devolver a tabela de syscalls. */
+#define MAX_HOOKS 32
+static struct { void *orig, *repl; } g_hook_tab[MAX_HOOKS];
+static int g_hook_n;
+
 static void hook_in(const char *mod, const char *lib, u32 nid, void *repl, void **orig)
 {
     u32 f = sctrlHENFindFunction(mod, lib, nid);
@@ -213,7 +237,20 @@ static void hook_in(const char *mod, const char *lib, u32 nid, void *repl, void 
     }
     *orig = (void *)f;
     sctrlHENPatchSyscall((void *)f, repl);
+    if (g_hook_n < MAX_HOOKS) {
+        g_hook_tab[g_hook_n].orig = (void *)f;
+        g_hook_tab[g_hook_n].repl = repl;
+        g_hook_n++;
+    }
     g_hooks++;
+}
+
+static void unhook_all(void)
+{
+    while (g_hook_n > 0) {
+        g_hook_n--;
+        sctrlHENPatchSyscall(g_hook_tab[g_hook_n].repl, g_hook_tab[g_hook_n].orig);
+    }
 }
 
 static void hook(u32 nid, void *repl, void **orig)
@@ -275,6 +312,9 @@ static void capture(int stream, int vol_l, int vol_r, const void *pcm)
         return;
     unsigned int rec = (sizeof(pcast_hdr) + sizeof(pcast_audio) + bytes + 63) & ~63u;
 
+    /* Com as interrupcoes desligadas so a reserva do espaco; a copia do PCM
+     * (ate 32 KB) vem depois, com elas ligadas. O registro so fica visivel
+     * para a thread de som quando o magic e gravado, por ultimo. */
     unsigned int intr = sceKernelCpuSuspendIntr();
     unsigned int rd = ring_rd, wr = ring_wr, pos;
     if (wr >= rd) {
@@ -286,14 +326,16 @@ static void capture(int stream, int vol_l, int vol_r, const void *pcm)
     } else {
         goto drop;
     }
+    pcast_hdr *h = (pcast_hdr *)(g_ring + pos);
+    h->magic = 0;                       /* reservado, ainda nao pronto */
+    h->len = rec - sizeof(*h);
+    ring_wr = pos + rec;
+    sceKernelCpuResumeIntr(intr);
     {
-        pcast_hdr *h = (pcast_hdr *)(g_ring + pos);
         pcast_audio *a = (pcast_audio *)(h + 1);
-        h->magic = PCAST_MAGIC;
         h->type = PCAST_PKT_AUDIO;
         h->flags = 0;
         h->reserved = 0;
-        h->len = rec - sizeof(*h);
         h->arg = 0;
         a->stream = stream;
         a->channels = au_channels[stream];
@@ -303,9 +345,9 @@ static void capture(int stream, int vol_l, int vol_r, const void *pcm)
         a->rate = au_rate[stream];
         a->samples = frames;
         memcpy(a + 1, pcm, bytes);
-        ring_wr = pos + rec;
+        __asm__ volatile("" ::: "memory");   /* dados antes do magic */
+        ((volatile pcast_hdr *)h)->magic = PCAST_MAGIC;
     }
-    sceKernelCpuResumeIntr(intr);
     {
         int k1 = pspSdkSetK1(0);       /* hook na syscall do jogo: ver h_setfb */
         sceKernelSignalSema(g_audio_sema, 1);
@@ -479,12 +521,33 @@ static int audio_thread(SceSize args, void *argp)
             end = (wr > rd) ? wr : wrap;
             sceKernelCpuResumeIntr(intr);
 
-            if (usb_send(USB_EP_AUDIO, g_ring + rd, end - rd, 200000) <= 0)
+            /* So os registros ja copiados (magic gravado), em ordem: um hook
+             * que ainda esta copiando o PCM segura os seguintes ate a proxima volta. */
+            unsigned int ready = rd;
+            while (ready < end) {
+                const volatile pcast_hdr *rh = (const volatile pcast_hdr *)(g_ring + ready);
+                if (rh->magic != PCAST_MAGIC)
+                    break;
+                ready += sizeof(pcast_hdr) + rh->len;
+            }
+            if (ready > end) {          /* registro corrompido: descarta o anel e segue */
+                intr = sceKernelCpuSuspendIntr();
+                ring_rd = ring_wr;
+                sceKernelCpuResumeIntr(intr);
+                break;
+            }
+            if (ready == rd)            /* o primeiro ainda esta em copia */
+                break;
+
+            if (usb_send(USB_EP_AUDIO, g_ring + rd, ready - rd, 200000) <= 0)
                 ok = 0;
             sent = 1;
 
+            /* Falhou: descarta so o que tentou mandar (som velho nao serve). Pular
+             * ate o ring_wr descartaria tambem um registro em copia, e o espaco
+             * dele poderia ser reservado de novo com a copia ainda em curso. */
             intr = sceKernelCpuSuspendIntr();
-            ring_rd = ok ? end : ring_wr;     /* falhou: descarta, som velho nao serve */
+            ring_rd = ready;
             sceKernelCpuResumeIntr(intr);
         }
         if (sent && ok)
@@ -590,7 +653,20 @@ static void *hijack(u32 addr, void *repl, trampoline *tr)
     return tr->code;
 }
 
+/* Desfaz o hijack: devolve as duas instrucoes originais. */
+static void unhijack(u32 addr, const trampoline *tr)
+{
+    u32 *f = (u32 *)addr;
+    unsigned int intr = sceKernelCpuSuspendIntr();
+    f[0] = tr->code[0];
+    f[1] = tr->code[1];
+    sceKernelCpuResumeIntr(intr);
+    sceKernelDcacheWritebackAll();
+    sceKernelIcacheInvalidateAll();
+}
+
 static int (*o_usb_start)(const char *, int, void *);
+static u32 g_usb_start_addr;            /* sceUsbStart desviado (0 = nao) */
 
 static void self_usb_shutdown(void)
 {
@@ -617,8 +693,10 @@ static void install_usb_hooks(void)
 {
     u32 f = sctrlHENFindFunction("sceUSB_Driver", "sceUsb", 0xAE5DE6AF);   /* sceUsbStart */
     o_usb_start = hijack(f, h_usb_start, &tr_usb_start);
-    if (o_usb_start)
+    if (o_usb_start) {
+        g_usb_start_addr = f;
         g_hooks++;
+    }
     else
         logf_("sceUsbStart nao desviado", f, f ? *(u32 *)f : 0);
 }
@@ -694,6 +772,18 @@ static void on_packet(const pcast_hdr *h, const unsigned char *body)
 {
     switch (h->type) {
     case PCAST_PKT_HELLO:
+        /* Versao diferente: responde (o ACK leva a versao do plugin, e o PC
+         * avisa para atualizar) mas nao transmite -- as structs podem ter
+         * mudado e o PC leria lixo. */
+        if (h->arg != PCAST_VERSION) {
+            static unsigned int last_bad;
+            if (h->arg != last_bad)     /* uma linha por versao, nao uma por HELLO */
+                logf_("HELLO de outra versao (PC / plugin)", h->arg, PCAST_VERSION);
+            last_bad = h->arg;
+            g_streaming = 0;
+            g_need_ack = 1;
+            break;
+        }
         if (h->len >= sizeof(pcast_config)) {
             const pcast_config *c = (const pcast_config *)body;
             g_fps = c->fps ? c->fps : 30;
@@ -737,7 +827,11 @@ static int rx_thread(SceSize args, void *argp)
         while (off + (int)sizeof(pcast_hdr) <= n) {
             pcast_hdr h;
             memcpy(&h, buf + off, sizeof(h));
-            if (h.magic != PCAST_MAGIC || off + (int)sizeof(h) + (int)h.len > n)
+            /* Conta sem sinal: um len >= 2^31 virava negativo e levava a leitura
+             * para fora do buffer. len multiplo de 4 mantem o corpo alinhado
+             * (leitura desalinhada e excecao no MIPS). */
+            if (h.magic != PCAST_MAGIC || (h.len & 3) ||
+                h.len > (unsigned int)(n - off - (int)sizeof(h)))
                 break;
             on_packet(&h, buf + off + sizeof(h));
             off += sizeof(h) + h.len;
@@ -840,8 +934,7 @@ static void pipe_init(void)
         return;                         /* sem espaco para dois quadros */
     g_pipe_ev = sceKernelCreateSema("pcast_pev", 0, 0, 1, NULL);
     /* So espera o USB: prioridade alta nao tira CPU do jogo (ver usbdrv.c). */
-    SceUID th = sceKernelCreateThread("pcast_send", pipe_thread, 0x18, 0x1000, 0, NULL);
-    if (g_pipe_ev >= 0 && th >= 0 && sceKernelStartThread(th, 0, NULL) >= 0)
+    if (g_pipe_ev >= 0 && start_thread("pcast_send", pipe_thread, 0x18, 0x1000, 0) >= 0)
         g_pipe_ok = 1;
 }
 
@@ -858,6 +951,28 @@ static void pipe_drain(int take)
     g_pipe_hold = 1;
     for (n = 0; n < 1000 && (g_slot[0] == SLOT_SENDING || g_slot[1] == SLOT_SENDING); n++)
         sceKernelDelayThread(1000);
+}
+
+/*
+ * O laco de video vai mandar pelo caminho sequencial (mesmo endpoint 0x81 e
+ * mesmo pedido USB da pcast_send). Acontece quando o modo muda no meio da
+ * transmissao -- 32 bits automatico ligou, o jogo trocou 8888 por 565, o 60
+ * fps desligou. Descarta o quadro pronto que ainda nao saiu e espera o que
+ * esta saindo; sem isto as duas threads usavam o mesmo pedido ao mesmo tempo.
+ * Retorna 0 se o envio em curso nao terminou (pula este quadro).
+ */
+static int pipe_idle(void)
+{
+    int k, n;
+    if (!g_pipe_ok)
+        return 1;
+    unsigned int intr = sceKernelCpuSuspendIntr();
+    for (k = 0; k < 2; k++)
+        if (g_slot[k] == SLOT_READY) g_slot[k] = SLOT_FREE;
+    sceKernelCpuResumeIntr(intr);
+    for (n = 0; n < 1100 && (g_slot[0] == SLOT_SENDING || g_slot[1] == SLOT_SENDING); n++)
+        sceKernelDelayThread(1000);
+    return g_slot[0] != SLOT_SENDING && g_slot[1] != SLOT_SENDING;
 }
 
 /*
@@ -879,7 +994,7 @@ static void busy_add(unsigned int us) { g_busy_extra += us; }
 /* Copia, converte e entrega um quadro inteiro (ou meio quadro com --interlace)
  * para a thread de envio. 0 se os dois buffers estao ocupados. */
 static int pipe_capture(void *top, int bw, int fmt, int convert, int par,
-                        unsigned int frame_no, unsigned int *dma_fail)
+                        unsigned int frame_no)
 {
     int bpp = (fmt == PCAST_FMT_8888) ? 4 : 2;
     int line = bw * bpp;
@@ -926,7 +1041,6 @@ static int pipe_capture(void *top, int bw, int fmt, int convert, int par,
     }
     unsigned int t1 = sceKernelGetSystemTimeLow();
     busy_add(t1 - t0);
-    (void)dma_fail;
 
     pcast_hdr *h = (pcast_hdr *)out;
     pcast_frame *f = (pcast_frame *)(out + sizeof(*h));
@@ -1040,7 +1154,10 @@ static int video_loop(void)
                 g_auto32 = 1;
             else if (game_fps >= 24)
                 g_auto32 = 0;
-            g_dbg.color = g_full_color ? PCAST_COLOR_FORCE32 : (g_auto32 ? PCAST_COLOR_AUTO32 : PCAST_COLOR_CONVERT);
+            /* Com o 60 fps ativo o quadro sai pelo modo paralelo, que so tem
+             * buffers de 16 bits: o --full-color fica sem efeito ate ele desligar. */
+            g_dbg.color = (g_full_color && !g_field_on) ? PCAST_COLOR_FORCE32
+                        : (g_auto32 ? PCAST_COLOR_AUTO32 : PCAST_COLOR_CONVERT);
         }
         if (g_need_ack) {
             if (g_pipe_ok)
@@ -1119,12 +1236,14 @@ static int video_loop(void)
          * em sequencia pela DMA (nao gasta CPU), e 32 bits sem conversao nao
          * cabe em dois buffers. */
         if (g_pipe_ok && (g_field_on || convert)) {
-            if (pipe_capture(top, bw, fmt, fmt == PCAST_FMT_8888 /* buffers sao de 16 bits */, frame_no & 1, frame_no + 1, &dma_fail))
+            if (pipe_capture(top, bw, fmt, fmt == PCAST_FMT_8888 /* buffers sao de 16 bits */, frame_no & 1, frame_no + 1))
                 frame_no++;
             continue;
         }
-        /* Entrelacado so com o quadro inteiro no buffer. */
-        int field = 0;   /* meio quadro sequencial (sem buffer para o paralelo) desativado: custava demais */
+        /* Daqui para baixo o envio e sequencial: o meio quadro so existe no
+         * modo paralelo (sequencial custava demais). */
+        if (!pipe_idle())
+            continue;
 
         frame_no++;
         int y0;
@@ -1137,61 +1256,30 @@ static int video_loop(void)
             unsigned int t0 = sceKernelGetSystemTimeLow();
             /* Quadro 8888 inteiro: escolhe entre DMA + conversao da RAM e
              * conversao lendo direto da VRAM (mede os dois nos 16 primeiros). */
-            if (g_method_reset) {
-                g_method_reset = 0;
-                g_dbg.method = PCAST_METHOD_TESTING;
-                m_us[0] = m_us[1] = m_n[0] = m_n[1] = 0;
-            }
             int direct = 0;
-            if (convert && !field && rows == PCAST_SCREEN_H && g_conv == PCAST_CONV_VFPU) {
+            if (convert && rows == PCAST_SCREEN_H && g_conv == PCAST_CONV_VFPU) {
                 if (g_dbg.method == PCAST_METHOD_TESTING)
                     direct = frame_no & 1;
                 else
                     direct = (g_dbg.method == PCAST_METHOD_DIRECT);
             }
             g_dbg.stage = PCAST_STAGE_DMA;
-            if (direct) {
-                /* sem copia: a conversao abaixo le a VRAM */
-            } else {
-            sceKernelDcacheWritebackInvalidateRange(dst, bytes);
-            if (sceDmacMemcpy(dst, src, bytes) < 0) {
-                /* DMA ocupada/recusada: copia pela CPU a partir da VRAM sem cache. */
-                memcpy(dst, (void *)((unsigned int)src | 0x40000000), bytes);
-                sceKernelDcacheWritebackRange(dst, bytes);
-                dma_fail++;
-            }
+            if (!direct) {   /* direto: sem copia, a conversao abaixo le a VRAM */
+                sceKernelDcacheWritebackInvalidateRange(dst, bytes);
+                if (sceDmacMemcpy(dst, src, bytes) < 0) {
+                    /* DMA ocupada/recusada: copia pela CPU a partir da VRAM sem cache. */
+                    memcpy(dst, (void *)((unsigned int)src | 0x40000000), bytes);
+                    sceKernelDcacheWritebackRange(dst, bytes);
+                    dma_fail++;
+                }
             }
             unsigned int t1 = sceKernelGetSystemTimeLow();
 
             /* 8888 -> 565 no proprio buffer, linha a linha, cortando a
              * margem da VRAM (bw 512 -> 480): 557 KB viram 261 KB. */
-            int out_stride = bw, out_fmt = fmt, out_rows = rows, out_y0 = y0;
+            int out_stride = bw, out_fmt = fmt;
             unsigned int out_bytes = bytes;
-            if (field) {
-                /* Meio quadro: linhas pares (field 1) ou impares (2), cortadas
-                 * em 480 e juntas no inicio do buffer. Cada linha de saida fica
-                 * antes da de entrada, entao da para fazer no lugar. */
-                int k, par = field - 1;
-                out_rows = PCAST_SCREEN_H / 2;
-                for (k = 0; k < out_rows; k++) {
-                    unsigned char *in = dst + (2 * k + par) * line;
-                    unsigned char *out = dst + k * PCAST_SCREEN_W * 2;
-                    if (convert) {
-                        if (g_conv == PCAST_CONV_VFPU)
-                            conv_8888_to_565_vfpu((const unsigned *)in, (unsigned short *)out, PCAST_SCREEN_W);
-                        else
-                            conv_8888_to_565_c((const unsigned *)in, (unsigned short *)out, PCAST_SCREEN_W);
-                    } else if (out != in) {
-                        unsigned *o = (unsigned *)out, *i = (unsigned *)in;
-                        int n = PCAST_SCREEN_W / 2;
-                        while (n--) *o++ = *i++;
-                    }
-                }
-                out_stride = PCAST_SCREEN_W;
-                out_fmt = convert ? PCAST_FMT_565 : fmt;
-                out_bytes = out_rows * PCAST_SCREEN_W * 2;
-                out_y0 = par;
-            } else if (convert) {
+            if (convert) {
                 int r;
                 for (r = 0; r < rows; r++) {
                     const unsigned *in = direct
@@ -1209,7 +1297,7 @@ static int video_loop(void)
             }
             unsigned int t2 = sceKernelGetSystemTimeLow();
             busy_acc += t2 - t0;
-            if (g_dbg.method == PCAST_METHOD_TESTING && convert && !field && rows == PCAST_SCREEN_H) {
+            if (g_dbg.method == PCAST_METHOD_TESTING && convert && rows == PCAST_SCREEN_H) {
                 m_us[direct] += t2 - t0;
                 if (++m_n[direct] >= 8 && m_n[!direct] >= 8) {
                     g_dbg.method = (m_us[1] < m_us[0]) ? PCAST_METHOD_DIRECT : PCAST_METHOD_DMA;
@@ -1225,10 +1313,10 @@ static int video_loop(void)
             h->type  = PCAST_PKT_FRAME;
             h->len   = PCAST_BLOCK_HDR - sizeof(*h) + out_bytes;
             h->arg   = 0;
-            h->flags = field ? PCAST_FRAME_FIELD : 0;
+            h->flags = 0;
             f->frame_no = frame_no;
-            f->y0       = out_y0;
-            f->rows     = out_rows;
+            f->y0       = y0;
+            f->rows     = rows;
             f->stride   = out_stride;
             f->fmt      = out_fmt;
             f->conv     = convert ? g_conv : PCAST_CONV_NONE;
@@ -1318,6 +1406,12 @@ static int main_thread(SceSize args, void *argp)
     }
 
     sceKernelDelayThread(2000000);   /* deixa o jogo terminar de subir */
+    {
+        /* O log so cresce (uma sessao por boot): acima de 64 KB recomeca. */
+        SceIoStat st;
+        if (sceIoGetstat(LOG_PATH, &st) >= 0 && st.st_size > LOG_MAX)
+            sceIoRemove(LOG_PATH);
+    }
     g_log_ready = 1;                 /* daqui em diante o log pode ir para o cartao */
     logf_("=== pspcast ===", PCAST_VERSION, 0);
     if (!o_vsh_read) {          /* sceVshBridge pode subir depois do plugin no XMB */
@@ -1339,14 +1433,10 @@ static int main_thread(SceSize args, void *argp)
     /* usb_init fica a cargo de usb_maintain(), que tambem refaz depois do
      * Modo USB do XMB ou de uma falha. */
 
-    SceUID rx = sceKernelCreateThread("pcast_rx", rx_thread, 0x18, 0x1000, 0, NULL);
-    if (rx >= 0)
-        sceKernelStartThread(rx, 0, NULL);
+    start_thread("pcast_rx", rx_thread, 0x18, 0x1000, 0);
     pipe_init();
     logf_("entrelacado em paralelo", g_pipe_ok, 0);
-    SceUID au = sceKernelCreateThread("pcast_audio", audio_thread, 0x12, 0x1000, 0, NULL);
-    if (au >= 0)
-        sceKernelStartThread(au, 0, NULL);
+    start_thread("pcast_audio", audio_thread, 0x12, 0x1000, 0);
 
     video_loop();
     return 0;
@@ -1364,18 +1454,29 @@ int module_start(SceSize args, void *argp)
      * travava o jogo ate terminar. Abaixo dele, o plugin roda quando o jogo
      * espera vsync/GPU -- sobra quase um quadro inteiro de folga, porque o
      * buffer exibido so e reescrito depois do proximo flip. */
-    SceUID th = sceKernelCreateThread("pcast_main", main_thread, 0x30, 0x2000, PSP_THREAD_ATTR_VFPU, NULL);
-    if (th >= 0)
-        sceKernelStartThread(th, 0, NULL);
+    start_thread("pcast_main", main_thread, 0x30, 0x2000, PSP_THREAD_ATTR_VFPU);
     return 0;
 }
 
+/*
+ * Quase nunca roda (sair do jogo reinicia o kernel), mas se o modulo for
+ * descarregado os hooks nao podem ficar apontando para memoria liberada:
+ * para as threads, devolve a tabela de syscalls e o sceUsbStart original.
+ */
 int module_stop(SceSize args, void *argp)
 {
+    int i;
     (void)args; (void)argp;
     g_running = 0;
     g_streaming = 0;
+    for (i = 0; i < g_thread_n; i++) {
+        SceUInt to = 3000000;           /* main_thread pode estar no atraso de 2 s do boot */
+        sceKernelWaitThreadEnd(g_threads[i], &to);
+    }
     screen_maintain();                  /* reacende a tela se estava apagada */
+    unhook_all();
+    if (g_usb_start_addr)
+        unhijack(g_usb_start_addr, &tr_usb_start);
     usb_shutdown();
     return 0;
 }
