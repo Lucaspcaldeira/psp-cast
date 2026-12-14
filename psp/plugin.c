@@ -799,6 +799,7 @@ static void on_packet(const pcast_hdr *h, const unsigned char *body)
         g_streaming = 1;
         g_method_reset = 1;             /* jogo/PC novo: mede de novo */
         g_auto32_blocked = 0;
+        g_auto32 = 0;                   /* nao herdar o "jogo lento" da conexao anterior */
         break;
     case PCAST_PKT_BYE:
         g_streaming = 0;
@@ -988,13 +989,72 @@ static const unsigned char *cached_rows(const unsigned char *p, int bytes)
     return c;
 }
 
+/*
+ * Rasgo: o buffer copiado e o que o jogo acabou de exibir (flip), e ele so
+ * volta a ser desenhado depois do proximo flip -- com dois buffers, o jogo
+ * passa a limpar e redesenhar exatamente este. Se houve flip durante a
+ * leitura, o fim do quadro pode ter vindo do desenho novo (faixas pretas com
+ * borda em degrau, vistas no XMB com animacao). Acontece quando a leitura
+ * comeca tarde (o flip foi durante o envio anterior) ou demora mais que um
+ * quadro. O quadro e descartado e o laco pega o flip seguinte, que e recente.
+ * Sem flips (captura pelo vblank) nao ha como saber: nao descarta.
+ */
+/*
+ * Pega o flip mais recente imediatamente antes de ler. A thread do plugin tem
+ * prioridade baixa: num jogo que ocupa a CPU (Gran Turismo) ela pode demorar
+ * para rodar depois de anotar o buffer, e o jogo ja trocou de novo -- o
+ * anotado esta sendo redesenhado, e o novo e um quadro completo. Com isto o
+ * descarte do torn() so pega flip DURANTE a leitura (0,7 ms num quadro de
+ * 16 bits), e nao a espera ate a thread rodar. Formato ou largura diferente:
+ * fica o anotado (o resto do laco ja foi calculado para ele).
+ */
+/* Prioridade alta so durante a copia pela DMA (ver o laco de video). */
+#define CAPTURE_PRIO 0x18
+static int prio_up(void)
+{
+    int old = sceKernelGetThreadCurrentPriority();
+    if (old > CAPTURE_PRIO)
+        sceKernelChangeThreadPriority(0, CAPTURE_PRIO);
+    return old;
+}
+
+static void prio_down(int old)
+{
+    if (old > CAPTURE_PRIO)
+        sceKernelChangeThreadPriority(0, old);
+}
+
+static void refresh_flip(int flip_mode, void **top, int bw, int fmt, unsigned int *seq)
+{
+    if (!flip_mode)
+        return;
+    unsigned int intr = sceKernelCpuSuspendIntr();
+    if (f_seq != *seq && f_top && f_bw == bw && f_fmt == fmt) {
+        *top = (void *)f_top;
+        *seq = f_seq;
+    }
+    sceKernelCpuResumeIntr(intr);
+}
+
+/* So e rasgo se o jogo trocou PARA OUTRO buffer: um sceDisplaySetFrameBuf
+ * com o mesmo buffer (alguns jogos repetem a chamada) nao redesenha o que
+ * esta sendo lido. Dois flips (outro e volta) durante uma leitura de no
+ * maximo ~16 ms nao acontecem a 60 fps. */
+static int torn(int flip_mode, unsigned int cap_seq, const void *cap_top)
+{
+    if (!flip_mode || f_seq == cap_seq || (const void *)f_top == cap_top)
+        return 0;
+    g_dbg.skips++;
+    return 1;
+}
+
 static volatile unsigned int g_busy_extra;
 static void busy_add(unsigned int us) { g_busy_extra += us; }
 
 /* Copia, converte e entrega um quadro inteiro (ou meio quadro com --interlace)
  * para a thread de envio. 0 se os dois buffers estao ocupados. */
 static int pipe_capture(void *top, int bw, int fmt, int convert, int par,
-                        unsigned int frame_no)
+                        unsigned int frame_no, int flip_mode, unsigned int *cap_seq)
 {
     int bpp = (fmt == PCAST_FMT_8888) ? 4 : 2;
     int line = bw * bpp;
@@ -1017,6 +1077,7 @@ static int pipe_capture(void *top, int bw, int fmt, int convert, int par,
     if (slot < 0)
         return 0;
     unsigned char *out = g_buf + slot * PIPE_SLOT;
+    refresh_flip(flip_mode, &top, bw, fmt, cap_seq);
     unsigned int pix = rows * PCAST_SCREEN_W * 2;
 
     /* Le a VRAM pelo cache, linha a linha, cortando em 480 e convertendo 8888
@@ -1041,6 +1102,10 @@ static int pipe_capture(void *top, int bw, int fmt, int convert, int par,
     }
     unsigned int t1 = sceKernelGetSystemTimeLow();
     busy_add(t1 - t0);
+    if (torn(flip_mode, *cap_seq, top)) {   /* o jogo ja redesenhava este buffer: descarta */
+        g_slot[slot] = SLOT_FREE;
+        return 0;
+    }
 
     pcast_hdr *h = (pcast_hdr *)out;
     pcast_frame *f = (pcast_frame *)(out + sizeof(*h));
@@ -1103,7 +1168,8 @@ static void screen_maintain(void)
 
 static int video_loop(void)
 {
-    unsigned int frame_no = 0, send_us = 0, dma_fail = 0, vb = 0, last_flip = 0;
+    unsigned int frame_no = 0, send_us = 0, dma_fail = 0, last_flip = 0;
+    unsigned int due = sceKernelGetSystemTimeLow();   /* proxima captura na agenda */
     unsigned int m_us[2] = { 0, 0 }, m_n[2] = { 0, 0 };   /* [0] DMA, [1] direto */
     unsigned int busy_acc = 0, busy_t0 = sceKernelGetSystemTimeLow(), flips_t0 = 0, sent_t0 = 0;
     int fails = 0;
@@ -1179,11 +1245,21 @@ static int video_loop(void)
 
         /* Fonte do quadro: o ultimo flip do jogo (quadro inteiro), ou o
          * buffer exibido no vblank se o jogo nao chama sceDisplaySetFrameBuf.
-         * Ritmo por tempo (folga de 4 ms): contar vblanks depois de um envio
-         * longo perdia quadros. */
+         *
+         * Ritmo por agenda: `due` anda um periodo a cada quadro capturado, e
+         * vale o primeiro flip a partir de due - 4 ms. Medir "periodo desde a
+         * ultima captura" perdia fps sempre que o jogo nao rodava a 60
+         * cravados: a 55 fps (Gran Turismo) os flips vem a cada ~18 ms, o
+         * segundo depois da captura chega aos ~36 ms e saiam 27-28 por
+         * segundo. Pela agenda, um atraso e compensado pegando o flip
+         * seguinte mais cedo: a media fica no fps pedido se o jogo passa dele.
+         * Atraso de mais de um periodo (carregamento, sem flips) nao vira
+         * rajada: a agenda recomeca de agora. */
         void *top;
         int bw, fmt;
         unsigned int now, period = 1000000 / (g_fps > 0 ? g_fps : 30);
+        if ((int)(due - sceKernelGetSystemTimeLow()) > (int)(2 * period))
+            due = sceKernelGetSystemTimeLow();    /* agenda velha (contador de 32 bits deu a volta) */
         g_dbg.flip_mode = o_setfb && !g_noflip && sceKernelGetSystemTimeLow() - f_last_us < 200000;
         if (g_dbg.flip_mode) {
             SceUInt to = 50000;
@@ -1191,7 +1267,7 @@ static int video_loop(void)
             if (sceKernelWaitSema(g_flip_sema, 1, &to) < 0 || f_seq == last_flip)
                 continue;
             now = sceKernelGetSystemTimeLow();
-            if (now - vb + 4000 < period)
+            if ((int)(now + 4000 - due) < 0)
                 continue;
             unsigned int intr = sceKernelCpuSuspendIntr();
             top = (void *)f_top;
@@ -1203,7 +1279,7 @@ static int video_loop(void)
             g_dbg.stage = PCAST_STAGE_VBLANK;
             sceDisplayWaitVblankStart();
             now = sceKernelGetSystemTimeLow();
-            if (now - vb + 4000 < period)
+            if ((int)(now + 4000 - due) < 0)
                 continue;
             if (sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE) < 0)
                 continue;
@@ -1215,7 +1291,8 @@ static int video_loop(void)
             g_dbg.skips++;
             continue;
         }
-        vb = now;
+        /* Agenda so anda com quadro capturado de fato (rasgado ou sem buffer: tenta o proximo flip). */
+        unsigned int next_due = ((int)(now - due) > (int)period ? now : due) + period;
 
         int bpp = (fmt == PCAST_FMT_8888) ? 4 : 2;
         int line = bw * bpp;
@@ -1236,14 +1313,18 @@ static int video_loop(void)
          * em sequencia pela DMA (nao gasta CPU), e 32 bits sem conversao nao
          * cabe em dois buffers. */
         if (g_pipe_ok && (g_field_on || convert)) {
-            if (pipe_capture(top, bw, fmt, fmt == PCAST_FMT_8888 /* buffers sao de 16 bits */, frame_no & 1, frame_no + 1))
+            if (pipe_capture(top, bw, fmt, fmt == PCAST_FMT_8888 /* buffers sao de 16 bits */, frame_no & 1, frame_no + 1,
+                             g_dbg.flip_mode, &last_flip)) {
                 frame_no++;
+                due = next_due;
+            }
             continue;
         }
         /* Daqui para baixo o envio e sequencial: o meio quadro so existe no
          * modo paralelo (sequencial custava demais). */
         if (!pipe_idle())
             continue;
+        refresh_flip(g_dbg.flip_mode, &top, bw, fmt, &last_flip);
 
         frame_no++;
         int y0;
@@ -1264,7 +1345,23 @@ static int video_loop(void)
                     direct = (g_dbg.method == PCAST_METHOD_DIRECT);
             }
             g_dbg.stage = PCAST_STAGE_DMA;
+            int rasgado = 0;
+            unsigned int t1;
             if (!direct) {   /* direto: sem copia, a conversao abaixo le a VRAM */
+                /*
+                 * Copia pela DMA em prioridade alta (como o envio USB): a DMA
+                 * leva ~0,7 ms num quadro de 16 bits e a CPU so espera. Na
+                 * prioridade baixa do plugin, a thread voltava a rodar varios
+                 * ms depois do fim da copia (o jogo ocupa a CPU), e o flip que
+                 * o jogo fazia nesse meio tempo -- com a copia ja pronta --
+                 * descartava o quadro a toa (~10 por segundo no Gran Turismo).
+                 * Em alta, o flip mais recente e pego logo antes e a conferencia
+                 * do rasgo e feita logo depois da copia.
+                 */
+                int old_prio = prio_up();
+                t0 = sceKernelGetSystemTimeLow();   /* tempo da copia, sem a espera para rodar */
+                refresh_flip(g_dbg.flip_mode, &top, bw, fmt, &last_flip);
+                src = (unsigned char *)top + y0 * line;
                 sceKernelDcacheWritebackInvalidateRange(dst, bytes);
                 if (sceDmacMemcpy(dst, src, bytes) < 0) {
                     /* DMA ocupada/recusada: copia pela CPU a partir da VRAM sem cache. */
@@ -1272,8 +1369,13 @@ static int video_loop(void)
                     sceKernelDcacheWritebackRange(dst, bytes);
                     dma_fail++;
                 }
+                /* Pela DMA a VRAM ja foi lida toda aqui (a conversao abaixo e na RAM). */
+                rasgado = torn(g_dbg.flip_mode, last_flip, top);
+                t1 = sceKernelGetSystemTimeLow();   /* antes de baixar: depois o jogo toma a CPU */
+                prio_down(old_prio);
+            } else {
+                t1 = sceKernelGetSystemTimeLow();
             }
-            unsigned int t1 = sceKernelGetSystemTimeLow();
 
             /* 8888 -> 565 no proprio buffer, linha a linha, cortando a
              * margem da VRAM (bw 512 -> 480): 557 KB viram 261 KB. */
@@ -1305,6 +1407,11 @@ static int video_loop(void)
                     logf_("8888: us por 8 quadros direto", m_us[1], 0);
                 }
             }
+            if (direct)                 /* direto: a VRAM foi lida durante a conversao */
+                rasgado = torn(g_dbg.flip_mode, last_flip, top);
+            if (rasgado)
+                break;                  /* nao envia; o laco pega o proximo flip */
+            due = next_due;
 
             pcast_hdr *h = (pcast_hdr *)g_buf;
             pcast_frame *f = (pcast_frame *)(g_buf + sizeof(*h));

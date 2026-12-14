@@ -46,6 +46,7 @@ static struct UsbInterface intp = { 0xFFFFFFFF, 0, 1 };
 #define EP_OUT (&endp[2])
 
 static volatile int g_attached, g_hispeed;
+static volatile unsigned int g_gen;   /* sobe a cada conexao com o PC (attach) */
 static int g_registered, g_started, g_activated;
 static int g_bus_ours;      /* fomos nos que ligamos o barramento (no XMB ele ja vem ligado) */
 static int g_last_err;      /* codigo bruto do ultimo erro do init, para o log */
@@ -57,7 +58,7 @@ int usb_last_error(void)
 
 static int usb_request(int a, int b, struct DeviceRequest *r) { (void)a; (void)b; (void)r; return 0; }
 static int usb_unknown(int a, int b, int c) { (void)a; (void)b; (void)c; return 0; }
-static int usb_attach(int speed, void *a, void *b) { (void)a; (void)b; g_hispeed = (speed == 2); g_attached = 1; return 0; }
+static int usb_attach(int speed, void *a, void *b) { (void)a; (void)b; g_hispeed = (speed == 2); g_gen++; g_attached = 1; return 0; }
 static int usb_detach(int a, int b, int c) { (void)a; (void)b; (void)c; g_attached = 0; return 0; }
 static int start_func(int s, void *a) { (void)s; (void)a; return 0; }
 static int stop_func(int s, void *a) { (void)s; (void)a; g_attached = 0; return 0; }
@@ -95,6 +96,8 @@ typedef struct {
     SceUID sema;
     struct UsbdDeviceReq req;
     volatile int pending, done, result;
+    unsigned int gen;        /* conexao em que o pedido foi feito */
+    unsigned int start_us;   /* quando o pedido foi feito */
 } xfer;
 
 static xfer g_tx[2], g_rx;   /* g_tx[USB_EP_VIDEO] = 0x81, g_tx[USB_EP_AUDIO] = 0x83 */
@@ -139,6 +142,8 @@ static int start_xfer(xfer *x, struct UsbEndpoint *ep, void *buf, int len, int s
     x->req.func = (void *)req_done;
     x->req.arg  = x;
     x->result   = 0;
+    x->gen      = g_gen;
+    x->start_us = sceKernelGetSystemTimeLow();
     x->pending  = 1;
     rc = send ? sceUsbbdReqSend(&x->req) : sceUsbbdReqRecv(&x->req);
     if (rc < 0)
@@ -160,6 +165,27 @@ static void abort_xfer(xfer *x, struct UsbEndpoint *ep)
     }
     x->pending = 0;
 }
+
+/*
+ * Pedido que nao vai mais terminar: feito numa conexao anterior (o cabo saiu
+ * e voltou -- o controlador zerou o endpoint e o pedido nunca e concluido) ou,
+ * para envio, parado ha mais de `max_age_us` (o PC parou de ler no meio de um
+ * quadro). Sem isto o pedido ficava na fila para sempre e todo envio seguinte
+ * esperava por ele: o canal de video parava (nem o ACK saia) enquanto o de som
+ * seguia. Cancela com o abort_xfer, que espera a conclusao atrasada e esvazia
+ * o semaforo -- a corrida que fez o driver nunca cancelar em timeout.
+ * max_age_us 0: so a troca de conexao (recebimento parado e normal sem PC).
+ */
+static void drop_stale(xfer *x, struct UsbEndpoint *ep, unsigned int max_age_us)
+{
+    if (!x->pending)
+        return;
+    if (x->gen != g_gen ||
+        (max_age_us && sceKernelGetSystemTimeLow() - x->start_us > max_age_us))
+        abort_xfer(x, ep);
+}
+
+#define TX_STALE_US 3000000
 
 int usb_ready(void)
 {
@@ -254,6 +280,7 @@ static int usb_send_inner(int ep, void *buf, int len, unsigned int timeout_us)
     if (!usb_ready())
         return -2;
 
+    drop_stale(x, ep_in(ep), TX_STALE_US);
     /* Pedido antigo ainda na fila (timeout anterior): espera ele primeiro. */
     if (x->pending) {
         if (wait_xfer(x, timeout_us) == 0 && x->pending)
@@ -301,6 +328,7 @@ int usb_recv(void *buf, int maxlen, unsigned int timeout_us)
     int rc;
     if (!usb_ready())
         return -2;
+    drop_stale(&g_rx, EP_OUT, 0);
     if (!g_rx.pending && !g_rx.done) {
         sceKernelDcacheWritebackInvalidateRange(g_rxbuf, sizeof(g_rxbuf));
         if (start_xfer(&g_rx, EP_OUT, g_rxbuf, sizeof(g_rxbuf), 0) < 0)
