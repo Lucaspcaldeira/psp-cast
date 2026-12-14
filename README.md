@@ -9,9 +9,12 @@
   Uma alternativa leve ao RemoteJoyLite, com áudio, controle e até 60 fps.
 </p>
 
+<p align="center"><a href="README.en.md">English</a></p>
+
 <p align="center">
   <img alt="Plataforma" src="https://img.shields.io/badge/PSP-CFW%20PRO%20%2F%20LME%20%2F%20ARK--4-1f6feb">
-  <img alt="PC" src="https://img.shields.io/badge/PC-Windows-0078d4">
+  <img alt="PC" src="https://img.shields.io/badge/PC-Windows%20%7C%20Linux-0078d4">
+  <a href="../../actions/workflows/build.yml"><img alt="build" src="../../actions/workflows/build.yml/badge.svg"></a>
   <img alt="Linguagens" src="https://img.shields.io/badge/C%20%2B%20Python-informational">
   <img alt="Licença" src="https://img.shields.io/badge/licen%C3%A7a-MIT-green">
 </p>
@@ -33,7 +36,8 @@ Dá para jogar o PSP na tela do PC com um controle de Xbox/PlayStation, gravar o
 
 ## Recursos
 
-- 🎮 **Imagem do jogo e do XMB** em tempo real, escalada para 2x, 3x, 4x ou tela cheia.
+- 🎮 **Imagem do jogo e do XMB** em tempo real, escalada para 2x, 3x, 4x ou tela cheia, com opção de escala inteira (pixels nítidos).
+- 📸 **Captura de tela** em PNG no tamanho original (480 × 272) com F12.
 - 🔊 **Som do PSP no PC**: captura todas as saídas de áudio (canais normais, SRC e Output2) e mistura no PC.
 - 🕹️ **Controle do PC vira controle do PSP**: Xbox, DualShock 4, DualSense ou teclado. Funciona também no XMB.
 - ⚡ **30 ou 60 fps**: o modo 60 liga sozinho quando o jogo passa de ~45 fps e volta para 30 em menus e carregamentos.
@@ -49,8 +53,8 @@ Dá para jogar o PSP na tela do PC com um controle de Xbox/PlayStation, gravar o
 |---|---|
 | **PSP** | Qualquer modelo com CFW (testado no PSP E-1000 "Street" com PRO/LME; ARK-4 também deve funcionar) |
 | **Cabo** | USB de **dados** (cabo só de carga não serve) |
-| **PC** | Windows 10/11 |
-| **Driver** | WinUSB, instalado uma vez pelo [Zadig](https://zadig.akeo.ie/) |
+| **PC** | Windows 10/11 (Linux pelo código, ainda pouco testado: veja abaixo) |
+| **Driver** | Windows: WinUSB, instalado uma vez pelo [Zadig](https://zadig.akeo.ie/). Linux: uma regra udev |
 
 ## Instalação
 
@@ -81,6 +85,24 @@ Dá para jogar o PSP na tela do PC com um controle de Xbox/PlayStation, gravar o
    3. Escolha o dispositivo **054C 01DC** (aparece como *Unknown Device*), selecione **WinUSB** e clique em *Install Driver*.
 3. No PSP Cast, escolha as opções e clique em **Iniciar**. A imagem aparece em alguns segundos.
 
+> Use o `pspcast.prx` e o `PSPCast.exe` da **mesma Release**. Com versões diferentes, a janela avisa e não transmite.
+
+### Linux (experimental)
+
+No Linux não há driver para instalar, só a permissão de acesso ao aparelho USB:
+
+```bash
+echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="01dc", MODE="0666"' \
+  | sudo tee /etc/udev/rules.d/60-pspcast.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger
+sudo apt install libportaudio2 python3-tk     # som e tela de configurações (Debian/Ubuntu)
+
+python3 -m venv .venv && .venv/bin/pip install -r pc/requirements.txt
+.venv/bin/python pc/launcher.py
+```
+
+As configurações e o log ficam em `~/.config/PSPCast/`.
+
 ## Uso
 
 ### Controles
@@ -106,6 +128,8 @@ Os botões do PC somam com os do próprio PSP. O controle funciona mesmo com a j
 | **F2** | Suavização da imagem |
 | **F3** | Estatísticas (fps, MB/s, formato de cor, tempos) |
 | **F5** | Acende/apaga a tela do PSP |
+| **F6** | Escala inteira (pixels iguais, com bordas pretas) |
+| **F12** | Salva a tela em PNG (480 × 272) em `Imagens/PSPCast` |
 | **F4** | Modo de desentrelaçamento (só com 60 fps entrelaçado) |
 
 ### Opções
@@ -116,10 +140,11 @@ Os botões do PC somam com os do próprio PSP. O controle funciona mesmo com a j
 | **60 fps** | Quadros inteiros a 60 fps enquanto o jogo roda acima de ~45 fps; nos menus e carregamentos volta a 30. |
 | **Entrelaçado** | Com 60 fps: manda meio quadro por vez (metade do USB). O PC reconstrói a imagem com desentrelaçamento adaptativo. Use se o 60 normal não chegar. |
 | **Jogos de 32 bits** | *Automático* (recomendado), *sempre 32 bits* (cores exatas, ~20 fps) ou *sempre 16 bits*. |
+| **Escala inteira** | Só aumenta por múltiplos inteiros (2x, 3x…): todos os pixels do mesmo tamanho, sobrando borda preta. |
 | **Apagar a tela do PSP** | Economiza bateria enquanto transmite. |
 | **Som** | Liga/desliga o áudio e escolhe a saída de som do PC. |
 
-As configurações ficam em `%APPDATA%\PSPCast\config.json` e o log do programa em `%APPDATA%\PSPCast\pspcast.log`.
+As configurações ficam em `%APPDATA%\PSPCast\config.json` e o log do programa em `%APPDATA%\PSPCast\pspcast.log` (acima de 1 MB ele vira `pspcast.log.1`). Um valor inválido no `config.json` volta ao padrão, com aviso no log.
 
 ## Como funciona
 
@@ -178,13 +203,24 @@ py -3.12 -m venv .venv
 bash build_pc.sh                         # gera dist/PSPCast/PSPCast.exe (PyInstaller)
 ```
 
-`pc/pspcast.py` também roda direto pela linha de comando: `--fps 60`, `--interlace`, `--full-color`, `--convert`, `--no-audio`, `--audio-device N`, `--keep-screen`, `--fullscreen`, `--scale N`.
+`pc/pspcast.py` também roda direto pela linha de comando: `--fps 60`, `--interlace`, `--full-color`, `--convert`, `--no-audio`, `--audio-device N`, `--keep-screen`, `--fullscreen`, `--scale N`, `--integer-scale`.
+
+### Testes e CI
+
+```bash
+.venv/Scripts/python -m pytest -q tests
+```
+
+Os testes não precisam do PSP. Eles conferem o protocolo do PC contra o `common/pcast_protocol.h` (constantes e tamanhos de struct), o tratamento das mensagens do plugin, o mixer de som e a validação das configurações.
+
+O GitHub Actions ([`.github/workflows/build.yml`](.github/workflows/build.yml)) compila o plugin e o `PSPCast.exe` e roda os testes a cada push e PR. Numa tag `v*`, ele publica a Release com o `pspcast.prx` e o `PSPCast-windows.zip`.
 
 ## Problemas comuns
 
 | Sintoma | O que fazer |
 |---|---|
 | Janela fica em "procurando o PSP" | Instale o driver **WinUSB** para `054C 01DC` no Zadig; confira se o cabo é de dados. |
+| "versões diferentes" na janela | O `pspcast.prx` e o PSP Cast são de Releases diferentes: baixe os dois da mesma. |
 | Nada aparece nem no Zadig | Plugin não carregou: confira as linhas no `GAME.TXT`/`VSH.TXT` e desligue o PSP de verdade. |
 | Não existe `ms0:/pspcast.log` | O plugin não foi carregado naquele modo (jogo ou XMB). |
 | `usb_init` com erro no log | Outro driver USB ativo (Modo USB, RemoteJoyLite). |
@@ -199,6 +235,7 @@ O plugin grava cada etapa em `ms0:/pspcast.log`, e o **F3** mostra as estatísti
 psp/        plugin do PSP (C, PSPSDK)
 common/     protocolo USB compartilhado
 pc/         programa do PC (Python): pspcast.py, launcher.py, audio.py, diag.py
+tests/      testes do programa do PC (pytest, sem PSP)
 assets/     ícone
 tools/      gerador do ícone
 ```
