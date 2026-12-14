@@ -9,13 +9,25 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tkinter as tk
 from tkinter import ttk
 
-APP_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PSPCast")
+
+def _app_dir() -> str:
+    """%APPDATA%\\PSPCast no Windows; ~/.config/PSPCast (ou $XDG_CONFIG_HOME) no Linux/macOS."""
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "PSPCast")
+
+
+APP_DIR = _app_dir()
 CONFIG = os.path.join(APP_DIR, "config.json")
 LOG = os.path.join(APP_DIR, "pspcast.log")
+LOG_MAX = 1024 * 1024             # acima de 1 MB o log vira pspcast.log.1 no proximo inicio
 
 DEFAULTS = {
     "fps": 30,
@@ -23,10 +35,19 @@ DEFAULTS = {
     "color": "auto",          # auto | full | convert
     "scale": 2,
     "fullscreen": False,
+    "integer_scale": False,
     "screen_off": True,
     "audio": True,
-    "audio_device": "",       # nome; "" = padrao do Windows
+    "audio_device": "",       # nome; "" = padrao do sistema
     "skip": False,
+}
+
+# Valores aceitos por chave; o resto e bool ou str. Um config.json editado a mao
+# (ou de outra versao) com valor fora daqui derrubava o programa sem mensagem.
+ALLOWED = {
+    "fps": (30, 60),
+    "color": ("auto", "full", "convert"),
+    "scale": (2, 3, 4),
 }
 
 COLOR_LABELS = {
@@ -35,7 +56,7 @@ COLOR_LABELS = {
     "convert": "Sempre 16 bits (mais fps)",
 }
 SCALE_LABELS = {2: "2x (960 x 544)", 3: "3x (1440 x 816)", 4: "4x (1920 x 1088)"}
-DEFAULT_DEVICE = "Padrao do Windows"
+DEFAULT_DEVICE = "Padrao do sistema"
 
 
 def resource(name: str) -> str:
@@ -47,21 +68,56 @@ def resource(name: str) -> str:
     return ""
 
 
+def rotate_log(path: str = LOG, limit: int = LOG_MAX) -> None:
+    """Log grande vira .1 (o .1 anterior e descartado): o arquivo so crescia."""
+    try:
+        if os.path.getsize(path) > limit:
+            os.replace(path, path + ".1")
+    except OSError:
+        pass
+
+
 def setup_logging() -> None:
     os.makedirs(APP_DIR, exist_ok=True)
     if getattr(sys, "frozen", False) or sys.stdout is None:
+        rotate_log()
         f = open(LOG, "a", encoding="utf-8", buffering=1)
         sys.stdout = sys.stderr = f
 
 
-def load_config() -> dict:
+def sanitize_config(raw: dict) -> dict:
+    """DEFAULTS + o que vier do arquivo, descartando chave desconhecida e valor invalido."""
     cfg = dict(DEFAULTS)
+    if not isinstance(raw, dict):
+        return cfg
+    for k, v in raw.items():
+        if k not in DEFAULTS:
+            continue
+        default = DEFAULTS[k]
+        if k in ALLOWED:
+            ok = v in ALLOWED[k] and type(v) is type(default)
+        else:
+            ok = type(v) is type(default)   # bool nao passa por int, e vice-versa
+        if ok:
+            cfg[k] = v
+        else:
+            print(f"[config] {k}={v!r} invalido; usando {default!r}", flush=True)
+    return cfg
+
+
+def load_config() -> dict:
     try:
         with open(CONFIG, encoding="utf-8") as f:
-            cfg.update({k: v for k, v in json.load(f).items() if k in DEFAULTS})
+            return sanitize_config(json.load(f))
     except (OSError, ValueError):
-        pass
-    return cfg
+        return dict(DEFAULTS)
+
+
+def open_folder(path: str) -> None:
+    if sys.platform == "win32":
+        os.startfile(path)
+    else:
+        subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", path])
 
 
 def save_config(cfg: dict) -> None:
@@ -93,6 +149,8 @@ def to_argv(cfg: dict) -> list[str]:
         argv.append("--convert")
     if cfg["fullscreen"]:
         argv.append("--fullscreen")
+    if cfg["integer_scale"]:
+        argv.append("--integer-scale")
     if not cfg["screen_off"]:
         argv.append("--keep-screen")
     if not cfg["audio"]:
@@ -124,6 +182,7 @@ def show_settings(cfg: dict) -> dict | None:
     v_color = tk.StringVar(value=COLOR_LABELS[cfg["color"]])
     v_scale = tk.StringVar(value=SCALE_LABELS.get(cfg["scale"], SCALE_LABELS[2]))
     v_full = tk.BooleanVar(value=cfg["fullscreen"])
+    v_int = tk.BooleanVar(value=cfg["integer_scale"])
     v_screen = tk.BooleanVar(value=cfg["screen_off"])
     v_audio = tk.BooleanVar(value=cfg["audio"])
     devices = output_devices()
@@ -156,6 +215,8 @@ def show_settings(cfg: dict) -> dict | None:
                  width=18).grid(row=0, column=1, sticky="w", padx=6)
     ttk.Checkbutton(win, text="Abrir em tela cheia (F11 alterna)", variable=v_full).grid(row=1, column=0,
                                                                                        columnspan=2, sticky="w")
+    ttk.Checkbutton(win, text="Escala inteira: pixels nitidos, com bordas (F6 alterna)",
+                    variable=v_int).grid(row=2, column=0, columnspan=2, sticky="w")
 
     psp = ttk.LabelFrame(main, text="PSP", padding=8)
     psp.grid(row=4, column=0, sticky="ew", pady=4)
@@ -184,13 +245,13 @@ def show_settings(cfg: dict) -> dict | None:
             fps=v_fps.get(), interlace=v_inter.get(),
             color=next(k for k, lbl in COLOR_LABELS.items() if lbl == v_color.get()),
             scale=next(k for k, lbl in SCALE_LABELS.items() if lbl == v_scale.get()),
-            fullscreen=v_full.get(), screen_off=v_screen.get(), audio=v_audio.get(),
+            fullscreen=v_full.get(), integer_scale=v_int.get(), screen_off=v_screen.get(), audio=v_audio.get(),
             audio_device="" if v_dev.get() == DEFAULT_DEVICE else v_dev.get(), skip=v_skip.get())
         root.destroy()
 
     def open_logs():
         os.makedirs(APP_DIR, exist_ok=True)
-        os.startfile(APP_DIR)
+        open_folder(APP_DIR)
 
     bar = ttk.Frame(main)
     bar.grid(row=7, column=0, sticky="ew", pady=(12, 0))

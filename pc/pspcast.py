@@ -114,7 +114,11 @@ class Link:
         self.dev = None
         self.alive = False
         self.info: dict | None = None
+        self.peer_version: int | None = None   # versao do plugin, quando diferente da nossa
         self.lock = threading.Lock()
+        self._release_lock = threading.Lock()
+        self._threads: list[threading.Thread] = []
+        self._bad = {"quadro": 0, "som": 0}
         self.work = np.zeros((H, W, 3), np.uint8)
         self.frame: bytes | None = None         # ultimo quadro completo (RGB)
         self.frame_seq = 0
@@ -139,11 +143,21 @@ class Link:
             raise
         self.dev = dev
         self.info = None
+        self.peer_version = None
         self.alive = True
-        threading.Thread(target=self._reader, daemon=True).start()
+        self._threads = [threading.Thread(target=self._reader, daemon=True)]
         if self.mixer is not None:
-            threading.Thread(target=self._audio_reader, daemon=True).start()
+            self._threads.append(threading.Thread(target=self._audio_reader, daemon=True))
+        for t in self._threads:
+            t.start()
         return True
+
+    def _log_bad(self, kind: str, e: Exception) -> None:
+        """Mensagem que quebrou o tratamento: descarta e segue (a thread nao pode morrer)."""
+        self._bad[kind] += 1
+        n = self._bad[kind]
+        if n <= 5 or n % 100 == 0:
+            print(f"[{kind}] mensagem descartada ({n}): {e!r}", flush=True)
 
     def write(self, data: bytes, timeout_ms: int = 500) -> None:
         dev = self.dev
@@ -174,8 +188,11 @@ class Link:
         buf = usb.util.create_buffer(600 * 1024)  # pyusb so aceita array.array
         errors = 0
         while self.alive:
+            dev = self.dev
+            if dev is None:
+                break
             try:
-                n = self.dev.read(EP_IN, buf, timeout=1000)
+                n = dev.read(EP_IN, buf, timeout=1000)
                 errors = 0
             except usb.core.USBTimeoutError:
                 continue
@@ -186,7 +203,7 @@ class Link:
                     self.alive = False
                     break
                 try:
-                    self.dev.clear_halt(EP_IN)
+                    dev.clear_halt(EP_IN)
                 except Exception:
                     pass
                 time.sleep(0.05)
@@ -195,7 +212,10 @@ class Link:
                 print(f"[leitura USB] {e!r}", flush=True)
                 self.alive = False
                 break
-            self._handle(memoryview(buf)[:n])
+            try:
+                self._handle(memoryview(buf)[:n])
+            except Exception as e:
+                self._log_bad("quadro", e)
 
     def _audio_reader(self) -> None:
         """Endpoint 0x83: sequencia de registros AUDIO terminada por um NOP."""
@@ -219,41 +239,58 @@ class Link:
                 print(f"[leitura som] {e!r}", flush=True)
                 time.sleep(0.2)
                 continue
-            m = memoryview(buf)[:n]
-            off = 0
-            while off + HDR.size <= n:
-                magic, ptype, _, _, ln, _ = HDR.unpack_from(m, off)
-                if magic != MAGIC:
-                    break
-                if ptype == PKT_STATUS and off + HDR.size + STATUS.size <= n:
-                    d = dict(zip(STATUS_KEYS, STATUS.unpack_from(m, off + HDR.size)))
-                    now = time.monotonic()
-                    prev = self.status
-                    if prev and now > prev["t"]:  # taxas a partir de dois estados seguidos
-                        dt = now - prev["t"]
-                        d["game_fps"] = (d["flips"] - prev["flips"]) / dt
-                        d["sent_fps"] = (d["frames"] - prev["frames"]) / dt
-                    d["t"] = now
-                    self.status = d
-                elif ptype == PKT_AUDIO and off + HDR.size + AUDIO.size <= n:
-                    sid, ch, vl, vr, _, rate, samples = AUDIO.unpack_from(m, off + HDR.size)
-                    start = off + HDR.size + AUDIO.size
-                    pcm = m[start:start + samples * ch * 2]
-                    if len(pcm) == samples * ch * 2:
-                        self.mixer.push(sid, ch, vl, vr, rate, pcm)
-                off += HDR.size + ln
+            if self.peer_version is not None:
+                continue   # plugin de outra versao: layout das mensagens pode ser outro
+            try:
+                self._handle_audio(memoryview(buf)[:n])
+            except Exception as e:
+                self._log_bad("som", e)
+
+    def _handle_audio(self, m: memoryview) -> None:
+        n = len(m)
+        off = 0
+        while off + HDR.size <= n:
+            magic, ptype, _, _, ln, _ = HDR.unpack_from(m, off)
+            if magic != MAGIC:
+                break
+            if ptype == PKT_STATUS and off + HDR.size + STATUS.size <= n:
+                d = dict(zip(STATUS_KEYS, STATUS.unpack_from(m, off + HDR.size)))
+                now = time.monotonic()
+                prev = self.status
+                if prev and now > prev["t"]:  # taxas a partir de dois estados seguidos
+                    dt = now - prev["t"]
+                    d["game_fps"] = (d["flips"] - prev["flips"]) / dt
+                    d["sent_fps"] = (d["frames"] - prev["frames"]) / dt
+                d["t"] = now
+                self.status = d
+            elif ptype == PKT_AUDIO and off + HDR.size + AUDIO.size <= n and self.mixer is not None:
+                sid, ch, vl, vr, _, rate, samples = AUDIO.unpack_from(m, off + HDR.size)
+                start = off + HDR.size + AUDIO.size
+                pcm = m[start:start + samples * ch * 2]
+                if len(pcm) == samples * ch * 2:
+                    self.mixer.push(sid, ch, vl, vr, rate, pcm)
+            off += HDR.size + ln
 
     def release(self) -> None:
+        """Para as threads de leitura e solta o USB. Pode vir de duas threads ao mesmo tempo."""
         import usb.util
-        self.alive = False
-        dev, self.dev = self.dev, None
-        if dev is not None:
-            try:
-                usb.util.release_interface(dev, 0)
-            except Exception:
-                pass
-            usb.util.dispose_resources(dev)
-        self.info = None
+        with self._release_lock:
+            self.alive = False
+            # Esperar as leituras em curso (timeout de 1 s) antes de liberar o
+            # aparelho: liberar com um read em andamento corria com ele.
+            me = threading.current_thread()
+            for t in self._threads:
+                if t is not me:
+                    t.join(timeout=2.5)
+            self._threads = []
+            dev, self.dev = self.dev, None
+            if dev is not None:
+                try:
+                    usb.util.release_interface(dev, 0)
+                except Exception:
+                    pass
+                usb.util.dispose_resources(dev)
+            self.info = None
 
     def _handle(self, msg: memoryview) -> None:
         if len(msg) < HDR.size:
@@ -262,9 +299,17 @@ class Link:
         if magic != MAGIC:
             return  # resto de um envio interrompido
         if ptype == PKT_HELLO_ACK and len(msg) >= HDR.size + INFO.size:
+            if arg != VERSION:
+                if self.peer_version != arg:
+                    print(f"[conexao] plugin na versao {arg}, programa na {VERSION}: atualize os dois", flush=True)
+                self.peer_version = arg
+                return
+            self.peer_version = None
             buf_bytes, kfree, hispeed, hooks, _, game = INFO.unpack_from(msg, HDR.size)
             self.info = {"version": arg, "buf": buf_bytes, "kfree": kfree, "hispeed": bool(hispeed),
                          "hooks": hooks, "game": game.split(b"\0")[0].decode("latin-1")}
+        elif self.peer_version is not None:
+            return   # plugin antigo que transmite mesmo assim: nao interpretar
         elif ptype == PKT_FRAME and len(msg) >= BLOCK_HDR:
             fno, y0, rows, stride, fmt, conv, copy_us, send_us, dma_fail, conv_us = FRAME.unpack_from(msg, HDR.size)
             bpp = 4 if fmt == 3 else 2
@@ -273,6 +318,8 @@ class Link:
             last_row = y0 + 2 * (rows - 1) if field else y0 + rows - 1
             if stride < W or last_row >= H or len(msg) < BLOCK_HDR + need or fmt > 3:
                 return
+            if field and (rows != H // 2 or y0 > 1):
+                return   # meio quadro e sempre 136 linhas, comecando na 0 ou na 1
             data = msg[BLOCK_HDR:BLOCK_HDR + need]
             if fmt == 3:  # 8888 na memoria = R, G, B, A
                 rgb = np.frombuffer(data, np.uint8).reshape(rows, stride, 4)[:, :W, :3]
@@ -365,18 +412,10 @@ class Link:
         other[m] = interp[m]
 
     def close(self) -> None:
-        import usb.util
         if self.dev is None:
             return
         self.write(pkt(PKT_BYE))
-        self.alive = False
-        time.sleep(0.2)
-        try:
-            usb.util.release_interface(self.dev, 0)
-            usb.util.dispose_resources(self.dev)
-        except Exception:
-            pass
-        self.dev = None
+        self.release()
 
 
 def connection_loop(link: Link, state: dict) -> None:
@@ -395,6 +434,12 @@ def connection_loop(link: Link, state: dict) -> None:
         last_hello = 0.0
         while state["running"] and link.alive:
             now = time.monotonic()
+            if link.peer_version is not None:
+                # Versoes diferentes: o plugin nao transmite; nao adianta insistir.
+                state["status"] = (f"versoes diferentes: plugin {link.peer_version}, programa {VERSION} "
+                                   f"- atualize o pspcast.prx e o PSPCast")
+                time.sleep(0.2)
+                continue
             # Sem ACK ainda, ou sem imagem ha 3 s (plugin parou o envio): pede de novo.
             if (link.info is None or now - link.last_frame_t > 3) and now - last_hello > 1:
                 link.hello()
@@ -402,8 +447,8 @@ def connection_loop(link: Link, state: dict) -> None:
             if link.info:
                 state["status"] = "conectado"
             time.sleep(0.1)
-        print("[conexao] perdida; reconectando", flush=True)
-        time.sleep(0.3)  # deixa a thread de leitura sair
+        if state["running"]:
+            print("[conexao] perdida; reconectando", flush=True)
         link.release()
 
 
@@ -471,6 +516,8 @@ HELP_LINES = [
     "F1   esta ajuda               F10  configuracoes",
     "F11  tela cheia (Esc sai)     F2   suavizacao da imagem",
     "F3   estatisticas             F5   acende/apaga a tela do PSP",
+    "F6   escala inteira (pixels nitidos, com bordas)",
+    "F12  salva a tela (PNG)",
     "F4   desentrelacamento (so com 60 fps entrelacado)",
     "",
     "Controle: A/B/X/Y = X/O/quadrado/triangulo, LB/RB = L/R,",
@@ -497,7 +544,27 @@ def build_parser() -> argparse.ArgumentParser:
                     help="jogos 8888: manda 32 bits sem converter (cores exatas, ~20 fps)")
     ap.add_argument("--audio-device", help="saida de som (nome ou numero; ver python -m sounddevice)")
     ap.add_argument("--fullscreen", action="store_true", help="abre em tela cheia")
+    ap.add_argument("--integer-scale", action="store_true",
+                    help="escala so por multiplos inteiros (pixels iguais; sobra borda preta). F6 alterna")
     return ap
+
+
+def screenshot_dir() -> str:
+    """Pasta das capturas (F12): Imagens/PSPCast, ou a pasta pessoal se nao houver Imagens."""
+    home = os.path.expanduser("~")
+    for name in ("Pictures", "Imagens"):
+        if os.path.isdir(os.path.join(home, name)):
+            return os.path.join(home, name, "PSPCast")
+    return os.path.join(home, "PSPCast")
+
+
+def fit_rect(sw: int, sh: int, integer: bool) -> tuple[int, int, int, int]:
+    """Area da imagem do PSP numa janela sw x sh: (x, y, largura, altura), centrada."""
+    s = min(sw / W, sh / H)
+    if integer and s >= 1:
+        s = int(s)
+    dw, dh = max(1, int(W * s)), max(1, int(H * s))
+    return (sw - dw) // 2, (sh - dh) // 2, dw, dh
 
 
 def main(argv: list[str] | None = None) -> str:
@@ -542,6 +609,10 @@ def run(args) -> str:
             pads[c.as_joystick().get_instance_id()] = c
 
     smooth, show_stats, fullscreen, show_help = True, False, False, False
+    integer = args.integer_scale
+    notice, notice_until = "", 0.0          # aviso curto no canto (ex.: captura salva)
+    scaled, scaled_key, dest = None, None, (0, 0)   # imagem escalada em cache
+    surf_buf = None                          # bytes por tras da surf (frombuffer nao copia)
     result = "quit"
     if args.fullscreen:
         fullscreen = True
@@ -573,6 +644,21 @@ def run(args) -> str:
                     state["running"] = False
                 elif ev.key == pygame.K_F2:
                     smooth = not smooth
+                elif ev.key == pygame.K_F6:
+                    integer = not integer
+                    notice, notice_until = f"escala inteira {'ligada' if integer else 'desligada'}", time.monotonic() + 2
+                elif ev.key == pygame.K_F12 and surf is not None:
+                    try:
+                        folder = screenshot_dir()
+                        os.makedirs(folder, exist_ok=True)
+                        name = "pspcast-" + time.strftime("%Y%m%d-%H%M%S") + ".png"
+                        pygame.image.save(surf, os.path.join(folder, name))   # 480x272, sem escala
+                        notice = f"salvo: {os.path.join(folder, name)}"
+                        print(f"[captura] {os.path.join(folder, name)}", flush=True)
+                    except Exception as e:
+                        notice = f"captura falhou: {e}"
+                        print(f"[captura] {e!r}", flush=True)
+                    notice_until = time.monotonic() + 3
                 elif ev.key == pygame.K_F3:
                     show_stats = not show_stats
                 elif ev.key == pygame.K_F5:
@@ -605,7 +691,10 @@ def run(args) -> str:
 
         with link.lock:
             if link.frame_seq != shown_seq and link.frame is not None:
-                surf = pygame.image.frombuffer(link.frame, (W, H), "RGB").copy()
+                # link.frame e trocado (bytes novo a cada quadro), nunca alterado:
+                # da para usar sem copiar, guardando a referencia em surf_buf.
+                surf_buf = link.frame
+                surf = pygame.image.frombuffer(surf_buf, (W, H), "RGB")
                 shown_seq = link.frame_seq
                 fps_count += 1
         if now - fps_t >= 1:
@@ -626,14 +715,28 @@ def run(args) -> str:
         sw, sh = screen.get_size()
         screen.fill((0, 0, 0))
         if surf is not None and link.info:
-            s = min(sw / W, sh / H)
-            dw, dh = int(W * s), int(H * s)
-            scaled = (pygame.transform.smoothscale if smooth else pygame.transform.scale)(surf, (dw, dh))
-            screen.blit(scaled, ((sw - dw) // 2, (sh - dh) // 2))
+            # Escalar custa caro (smoothscale para 1080p/4K): so quando muda o
+            # quadro, o tamanho da janela ou o modo -- nao a cada volta do laco.
+            key = (shown_seq, sw, sh, smooth, integer)
+            if key != scaled_key:
+                x, y, dw, dh = fit_rect(sw, sh, integer)
+                if (dw, dh) == (W, H):
+                    scaled = surf
+                else:
+                    scale_fn = pygame.transform.smoothscale if smooth and not integer else pygame.transform.scale
+                    scaled = scale_fn(surf, (dw, dh))
+                scaled_key, dest = key, (x, y)
+            screen.blit(scaled, dest)
         else:
             lines = [state["status"] or "iniciando...", ""]
             if "erro USB" in state["status"]:
-                lines += ["Driver do PSP Cast: no Zadig, instale WinUSB no", "dispositivo 054C 01DC (aparece como Unknown Device)."]
+                if sys.platform == "win32":
+                    lines += ["Driver do PSP Cast: no Zadig, instale WinUSB no",
+                              "dispositivo 054C 01DC (aparece como Unknown Device)."]
+                else:
+                    lines += ["Sem permissao no USB: instale a regra udev do README", "(054C 01DC) e reconecte o cabo."]
+            elif "versoes diferentes" in state["status"]:
+                lines += ["Use o pspcast.prx e o PSPCast da mesma versao (pagina de Releases)."]
             else:
                 lines += ["Abra um jogo ou o XMB no PSP com o cabo conectado."]
             lines += ["", "F1 ajuda   F10 configuracoes"]
@@ -665,6 +768,10 @@ def run(args) -> str:
             for i, t in enumerate(lines):
                 img = font.render(t, True, (255, 255, 0), (0, 0, 0))
                 screen.blit(img, (6, 6 + i * 18))
+
+        if notice and now < notice_until:
+            img = font.render(notice, True, (255, 255, 255), (0, 0, 0))
+            screen.blit(img, (6, sh - img.get_height() - 6))
 
         if show_help:
             box = pygame.Surface((sw, sh), pygame.SRCALPHA)
