@@ -25,7 +25,7 @@ PSP Cast has two parts:
 - 🎮 **Game and XMB video** in real time, at 2x, 3x, 4x or full screen, with optional integer scaling for sharp pixels.
 - 🔊 **PSP audio on the PC**: every output (regular channels, SRC and Output2) is mixed on the PC, with smooth clock-drift correction.
 - 🕹️ **PC controller as PSP controller**: Xbox, DualShock 4, DualSense or keyboard. It also works in the XMB.
-- ⚡ **30 or 60 fps**: 60 fps turns on by itself when the game runs above ~45 fps and falls back to 30 in menus and loading screens.
+- ⚡ **Steady 30 fps**, even when the game swings between 50 and 60 fps. There is also an **experimental** 60 fps mode that turns on by itself when the game runs above ~45 fps.
 - 🌈 **Automatic 32-bit color**: slow games are sent in 32 bits (exact colors). Fast games are converted to 16 bits on the VFPU so they fit in USB bandwidth.
 - 🔋 **PSP screen off** while streaming, to save battery. Unplugging the cable turns it back on.
 - 🏠 **Quit to the XMB from the PC**: hold the controller's PS button (or Home on the keyboard) for 1 s.

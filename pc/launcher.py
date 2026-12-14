@@ -198,8 +198,8 @@ def show_settings(cfg: dict) -> dict | None:
 
     img = ttk.LabelFrame(main, text="Imagem", padding=8)
     img.grid(row=2, column=0, sticky="ew", pady=4)
-    ttk.Radiobutton(img, text="30 fps (mais leve para o PSP)", variable=v_fps, value=30).grid(row=0, column=0, sticky="w")
-    ttk.Radiobutton(img, text="60 fps (liga sozinho quando o jogo passa de ~45 fps)", variable=v_fps,
+    ttk.Radiobutton(img, text="30 fps (recomendado: estavel e leve para o PSP)", variable=v_fps, value=30).grid(row=0, column=0, sticky="w")
+    ttk.Radiobutton(img, text="60 fps (experimental: no limite do USB, pode falhar e pesar no jogo)", variable=v_fps,
                     value=60).grid(row=1, column=0, sticky="w")
     chk_inter = ttk.Checkbutton(img, text="Entrelacado (metade do USB; use se os 60 fps nao chegarem)",
                                 variable=v_inter)

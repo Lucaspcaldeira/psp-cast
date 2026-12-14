@@ -40,7 +40,7 @@ Dá para jogar o PSP na tela do PC com um controle de Xbox/PlayStation, gravar o
 - 📸 **Captura de tela** em PNG no tamanho original (480 × 272) com F12.
 - 🔊 **Som do PSP no PC**: captura todas as saídas de áudio (canais normais, SRC e Output2) e mistura no PC.
 - 🕹️ **Controle do PC vira controle do PSP**: Xbox, DualShock 4, DualSense ou teclado. Funciona também no XMB.
-- ⚡ **30 ou 60 fps**: o modo 60 liga sozinho quando o jogo passa de ~45 fps e volta para 30 em menus e carregamentos.
+- ⚡ **30 fps estáveis**, mesmo com o jogo oscilando entre 50 e 60 fps. Há também um modo de 60 fps **experimental**, que liga sozinho quando o jogo passa de ~45 fps.
 - 🌈 **Cores de 32 bits automáticas**: jogos lentos vão em 32 bits (cores exatas); jogos rápidos são convertidos para 16 bits pela VFPU para caber no USB.
 - 🔋 **Tela do PSP apagada** enquanto transmite (economiza bateria) e sem modo de espera por inatividade. Tirar o cabo reacende a tela.
 - 🏠 **Sair do jogo pelo PC**: segurar o botão PS do controle (ou Home no teclado) por 1 s volta ao XMB.
@@ -136,8 +136,8 @@ Os botões do PC somam com os do próprio PSP. O controle funciona mesmo com a j
 
 | Opção | O que faz |
 |---|---|
-| **30 fps** | Padrão. O mais leve para o PSP. |
-| **60 fps** | Quadros inteiros a 60 fps enquanto o jogo roda acima de ~45 fps; nos menus e carregamentos volta a 30. |
+| **30 fps** | Padrão e recomendado: estável e o mais leve para o PSP. |
+| **60 fps** | **Experimental.** Quadros inteiros a 60 fps enquanto o jogo roda acima de ~45 fps (nos menus e carregamentos volta a 30). Fica no limite do USB e da memória do PSP: pode perder quadros e deixar o jogo mais lento. |
 | **Entrelaçado** | Com 60 fps: manda meio quadro por vez (metade do USB). O PC reconstrói a imagem com desentrelaçamento adaptativo. Use se o 60 normal não chegar. |
 | **Jogos de 32 bits** | *Automático* (recomendado), *sempre 32 bits* (cores exatas, ~20 fps) ou *sempre 16 bits*. |
 | **Escala inteira** | Só aumenta por múltiplos inteiros (2x, 3x…): todos os pixels do mesmo tamanho, sobrando borda preta. |
